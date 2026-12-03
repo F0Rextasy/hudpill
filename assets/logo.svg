@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="hudpill logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111622"/>
+      <stop offset="100%" stop-color="#090C12"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#263145" stroke-width="3"/>
+  <!-- Top Dynamic Island Capsule -->
+  <rect x="18" y="42" width="92" height="44" rx="22" fill="#0A0E16" stroke="url(#amber)" stroke-width="3.5"/>
+  <!-- Pulsing status indicator dot -->
+  <circle cx="40" cy="64" r="8" fill="url(#amber)"/>
+  <circle cx="40" cy="64" r="13" fill="none" stroke="#FBBF24" stroke-opacity="0.35" stroke-width="2"/>
+  <!-- Telemetry bars inside pill -->
+  <rect x="60" y="57" width="36" height="5" rx="2.5" fill="#F1F5F9"/>
+  <rect x="60" y="67" width="24" height="4" rx="2" fill="#38BDF8"/>
+</svg>

@@ -1,0 +1,141 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+pub const DEFAULT_ADDR: &str = "127.0.0.1:47821";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "hudpill",
+    version,
+    about = "Ultra-lightweight native Rust Dynamic Island HUD for coding agents on Windows, macOS, and Linux"
+)]
+pub struct Cli {
+    /// Local IPC address (also configurable via HUDPILL_ADDR)
+    #[arg(long, global = true, env = "HUDPILL_ADDR", default_value = DEFAULT_ADDR)]
+    pub addr: String,
+
+    /// Force live terminal HUD mode instead of native desktop pill window
+    #[arg(long)]
+    pub tui: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run headless local IPC server only (useful for testing or background services)
+    Daemon,
+
+    /// Emit a live agent state update to the running hudpill instance (<2ms)
+    Emit {
+        /// Agent name (e.g. claude, codex, opencode, cursor, antigravity)
+        #[arg(long, default_value = "claude")]
+        agent: String,
+
+        /// Unique session identifier
+        #[arg(long, default_value = "default")]
+        session: String,
+
+        /// Current agent state
+        #[arg(long, value_enum, default_value_t = StateArg::Thinking)]
+        state: StateArg,
+
+        /// Active repository or project name
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// Active tool name (e.g. Bash, Edit, Read)
+        #[arg(long)]
+        tool: Option<String>,
+
+        /// Short status summary shown inside the pill
+        #[arg(long)]
+        msg: Option<String>,
+
+        /// Incremental input tokens consumed in this turn
+        #[arg(long, default_value_t = 0)]
+        tokens_in: u64,
+
+        /// Incremental output tokens generated in this turn
+        #[arg(long, default_value_t = 0)]
+        tokens_out: u64,
+
+        /// Incremental USD cost for this turn
+        #[arg(long, default_value_t = 0.0)]
+        cost_usd: f64,
+
+        /// Process ID of the agent/terminal (enables one-click Focus Jump and Panic Kill)
+        #[arg(long)]
+        pid: Option<u32>,
+
+        /// Parse Claude Code hook JSON directly from stdin (PreToolUse / Notification / PostToolUse / Stop)
+        #[arg(long)]
+        from_claude_hook: bool,
+    },
+
+    /// Query active agent sessions and current pill status
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear completed or specific agent sessions from the pill
+    Clear {
+        /// Optional session id to clear (clears all finished sessions if omitted)
+        #[arg(long)]
+        session: Option<String>,
+    },
+
+    /// Panic Kill: terminate the tracked process for a runaway session
+    Kill {
+        /// Session id to terminate
+        session: String,
+    },
+
+    /// Install or uninstall coding agent hooks (with automatic .bak backup)
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Install hooks into a coding agent config (idempotent, creates .bak backup)
+    Install {
+        /// Target agent
+        #[arg(value_enum)]
+        target: HookTarget,
+
+        /// Custom settings.json path (defaults to ~/.claude/settings.json)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+    /// Remove hudpill hooks from a coding agent config
+    Uninstall {
+        /// Target agent
+        #[arg(value_enum)]
+        target: HookTarget,
+
+        /// Custom settings.json path (defaults to ~/.claude/settings.json)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum HookTarget {
+    Claude,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum StateArg {
+    Idle,
+    Thinking,
+    NeedsApproval,
+    Done,
+    Error,
+}
