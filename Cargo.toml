@@ -1,6 +1,6 @@
 [package]
 name = "hudpill"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Ultra-lightweight native Rust Dynamic Island HUD for coding agents (Claude Code, Codex, OpenCode, Cursor) on Windows, macOS, and Linux."

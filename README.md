@@ -35,7 +35,7 @@ Unedited Windows `PrintWindow` capture of the compiled `hudpill.exe` binary tran
 
 ## Hardware Spec Sheet
 
-| Spec | Typical Electron HUD | `hudpill` (Rust `v0.1.0`) |
+| Spec | Typical Electron HUD | `hudpill` (Rust `v0.1.1`) |
 |---|---:|---:|
 | Windows Release Binary (`x86_64-pc-windows-msvc`) | 150-250 MB | **643 KB (658,432 bytes)** |
 | External Runtime / Browser Engine | Chromium + Node.js | **None (0)** |
