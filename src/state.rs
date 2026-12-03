@@ -75,10 +75,12 @@ impl HudState {
         self.sessions.get(session).and_then(|s| s.pid)
     }
 
+    #[cfg(any(windows, test))]
     pub fn primary_pid(&self) -> Option<u32> {
         self.primary_session().and_then(|s| s.pid)
     }
 
+    #[cfg(any(windows, test))]
     fn primary_session(&self) -> Option<&SessionInfo> {
         self.sessions.values().max_by(|a, b| {
             a.state

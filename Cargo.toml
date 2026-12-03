@@ -6,9 +6,8 @@ rust-version = "1.87"
 description = "Ultra-lightweight native Rust Dynamic Island HUD for coding agents (Claude Code, Codex, OpenCode, Cursor) on Windows, macOS, and Linux."
 license = "MIT"
 repository = "https://github.com/F0Rextasy/hudpill"
-homepage = "https://github.com/F0Rextasy/hudpill"
 readme = "README.md"
-exclude = ["assets/demo.gif", "assets/hero-pill.png", "assets/architecture.png", "PLAN.md"]
+exclude = ["assets/demo.gif", "assets/hero-real.png", "assets/tui-real.png", "PLAN.md"]
 keywords = ["dynamic-island", "ai-agents", "claude-code", "hud", "cli"]
 categories = ["command-line-utilities", "development-tools", "gui"]
 
@@ -23,6 +22,7 @@ serde_json = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

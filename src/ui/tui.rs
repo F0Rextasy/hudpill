@@ -8,8 +8,31 @@ use anyhow::Result;
 use crate::protocol::AgentState;
 use crate::state::HudState;
 
+#[cfg(windows)]
+fn enable_windows_vt() {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, SetConsoleOutputCP,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+    };
+
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !handle.is_null() {
+            let mut mode: u32 = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_windows_vt() {}
+
 /// Cross-platform live ANSI terminal HUD bar (macOS, Linux, and Windows `--tui`).
 pub fn run_tui(bound_addr: &str, state: Arc<Mutex<HudState>>) -> Result<()> {
+    enable_windows_vt();
     let mut stdout = io::stdout();
     let mut tick: usize = 0;
 
@@ -37,19 +60,19 @@ pub fn run_tui(bound_addr: &str, state: Arc<Mutex<HudState>>) -> Result<()> {
         write!(stdout, "\x1b[2J\x1b[H")?;
         writeln!(
             stdout,
-            "  ╭────────────────────────────────────────────────────────────────────╮"
+            "  ╭──────────────────────────────────────────────────────────────────────╮"
         )?;
         writeln!(
             stdout,
-            "  │ {} {} {} \x1b[0m {:<54} │",
+            "  │ {} {} {:<7} \x1b[0m {:<56} │",
             dot_color,
             badge_color,
             snap.primary_state.badge_label(),
-            truncate(&snap.headline, 54)
+            truncate(&snap.headline, 56)
         )?;
         writeln!(
             stdout,
-            "  ╰────────────────────────────────────────────────────────────────────╯"
+            "  ╰──────────────────────────────────────────────────────────────────────╯"
         )?;
         writeln!(
             stdout,

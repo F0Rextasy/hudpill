@@ -40,11 +40,6 @@ pub fn focus_pid(target_pid: u32) -> bool {
     false
 }
 
-#[cfg(not(windows))]
-pub fn focus_pid(_target_pid: u32) -> bool {
-    false
-}
-
 /// Panic Kill: safely terminate a runaway agent process by PID.
 #[cfg(windows)]
 pub fn kill_pid(pid: u32) -> Result<()> {

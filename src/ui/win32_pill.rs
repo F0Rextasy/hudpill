@@ -21,8 +21,8 @@ use crate::actions::focus_pid;
 use crate::protocol::AgentState;
 use crate::state::HudState;
 
-const PILL_WIDTH: i32 = 420;
-const PILL_HEIGHT: i32 = 42;
+const PILL_WIDTH: i32 = 476;
+const PILL_HEIGHT: i32 = 44;
 const PILL_TOP_MARGIN: i32 = 10;
 const TIMER_ID: usize = 1;
 
@@ -192,7 +192,7 @@ unsafe fn paint_pill(hwnd: HWND) {
     let dot_pen = CreatePen(PS_SOLID, 1, dot_rgb);
     SelectObject(hdc, dot_brush);
     SelectObject(hdc, dot_pen);
-    Ellipse(hdc, 15, 15, 27, 27);
+    Ellipse(hdc, 16, 16, 28, 28);
 
     // Crisp UI text
     let face = wide("Segoe UI");
@@ -202,7 +202,7 @@ unsafe fn paint_pill(hwnd: HWND) {
     SetTextColor(hdc, rgb(241, 245, 249));
 
     let mut text_rect = RECT {
-        left: 36,
+        left: 38,
         top: 0,
         right: PILL_WIDTH - 14,
         bottom: PILL_HEIGHT,
