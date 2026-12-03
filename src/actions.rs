@@ -1,17 +1,75 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 
-/// Bring the top-level window belonging to `pid` to the foreground (Windows native).
+/// On Windows, walk the parent process tree from the current process to find the first
+/// ancestor PID owning a visible top-level window (e.g. WindowsTerminal, Code, Alacritty).
 #[cfg(windows)]
-pub fn focus_pid(target_pid: u32) -> bool {
+pub fn find_terminal_ancestor_pid() -> Option<u32> {
+    let start_pid = std::process::id();
+    let parent_map = snapshot_parent_pids();
+    let mut cur = start_pid;
+    let mut visited = std::collections::HashSet::new();
+
+    for _ in 0..16 {
+        if !visited.insert(cur) {
+            break;
+        }
+        if cur > 4 && find_visible_window_for_pid(cur).is_some() {
+            return Some(cur);
+        }
+        match parent_map.get(&cur).copied() {
+            Some(parent) if parent > 4 && parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn find_terminal_ancestor_pid() -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn snapshot_parent_pids() -> std::collections::HashMap<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+#[cfg(windows)]
+fn find_visible_window_for_pid(target_pid: u32) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
-        SW_RESTORE,
+        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        GW_OWNER,
     };
 
     struct SearchCtx {
         pid: u32,
-        found: HWND,
+        primary: HWND,
+        fallback: HWND,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -19,38 +77,143 @@ pub fn focus_pid(target_pid: u32) -> bool {
         let mut win_pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut win_pid);
         if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-            ctx.found = hwnd;
-            return 0; // stop enumeration
+            let is_top_level = GetWindow(hwnd, GW_OWNER).is_null();
+            let has_title = GetWindowTextLengthW(hwnd) > 0;
+            if is_top_level && has_title {
+                ctx.primary = hwnd;
+                return 0; // found ideal top-level window
+            }
+            if ctx.fallback.is_null() {
+                ctx.fallback = hwnd;
+            }
         }
         1
     }
 
     let mut ctx = SearchCtx {
         pid: target_pid,
-        found: std::ptr::null_mut(),
+        primary: std::ptr::null_mut(),
+        fallback: std::ptr::null_mut(),
     };
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
-        if !ctx.found.is_null() {
-            ShowWindow(ctx.found, SW_RESTORE);
-            SetForegroundWindow(ctx.found);
-            return true;
-        }
     }
-    false
+    if !ctx.primary.is_null() {
+        Some(ctx.primary)
+    } else if !ctx.fallback.is_null() {
+        Some(ctx.fallback)
+    } else {
+        None
+    }
 }
 
-/// Panic Kill: safely terminate a runaway agent process by PID.
+/// Bring the top-level window belonging to `target_pid` (or its terminal ancestor) to the foreground.
+/// Never hold `HudState` mutex while calling this function.
 #[cfg(windows)]
-pub fn kill_pid(pid: u32) -> Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+pub fn focus_pid(target_pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    if target_pid <= 4 {
+        return false;
+    }
+
+    // Try target_pid directly first; if it is a console child process without its own HWND,
+    // walk up its ancestor chain to locate the owning terminal/IDE window.
+    let mut hwnd = find_visible_window_for_pid(target_pid);
+    if hwnd.is_none() {
+        let parent_map = snapshot_parent_pids();
+        let mut cur = target_pid;
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..16 {
+            if !visited.insert(cur) {
+                break;
+            }
+            match parent_map.get(&cur).copied() {
+                Some(parent) if parent > 4 && parent != cur => {
+                    if let Some(found) = find_visible_window_for_pid(parent) {
+                        hwnd = Some(found);
+                        break;
+                    }
+                    cur = parent;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let Some(target_hwnd) = hwnd else {
+        return false;
+    };
 
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        // Only restore if minimized so maximized terminals stay maximized
+        if IsIconic(target_hwnd) != 0 {
+            ShowWindow(target_hwnd, SW_RESTORE);
+        }
+
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, 1) != 0;
+
+        BringWindowToTop(target_hwnd);
+        let ok = SetForegroundWindow(target_hwnd) != 0;
+
+        if attached {
+            AttachThreadInput(cur_thread, fg_thread, 0);
+        }
+        ok
+    }
+}
+
+/// Panic Kill: safely terminate a runaway local agent process by PID.
+/// Rejects protected PIDs (`<= 1`, self) and verifies local user ownership before terminating.
+pub fn kill_pid(pid: u32) -> Result<()> {
+    if pid <= 1 {
+        bail!("Refusing to terminate protected PID {}", pid);
+    }
+    if pid == std::process::id() {
+        bail!("Refusing to terminate hudpill's own PID {}", pid);
+    }
+    kill_pid_platform(pid)
+}
+
+#[cfg(windows)]
+fn kill_pid_platform(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            pid,
+        );
         if handle.is_null() {
             return Err(anyhow!("OpenProcess failed for PID {}", pid));
         }
+
+        let same_owner = verify_same_user_sid(handle);
+        if !same_owner {
+            CloseHandle(handle);
+            bail!(
+                "Refusing to terminate PID {}: process is not owned by the current user",
+                pid
+            );
+        }
+
         let ok = TerminateProcess(handle, 1);
         CloseHandle(handle);
         if ok == 0 {
@@ -60,8 +223,77 @@ pub fn kill_pid(pid: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+unsafe fn verify_same_user_sid(target_proc: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe fn get_token_user_buf(proc_handle: HANDLE) -> Option<Vec<u8>> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            None
+        } else {
+            Some(buf)
+        }
+    }
+
+    let Some(self_buf) = get_token_user_buf(GetCurrentProcess()) else {
+        return false;
+    };
+    let Some(target_buf) = get_token_user_buf(target_proc) else {
+        return false;
+    };
+    let self_user = &*(self_buf.as_ptr() as *const TOKEN_USER);
+    let target_user = &*(target_buf.as_ptr() as *const TOKEN_USER);
+    EqualSid(self_user.User.Sid, target_user.User.Sid) != 0
+}
+
 #[cfg(not(windows))]
-pub fn kill_pid(pid: u32) -> Result<()> {
+fn kill_pid_platform(pid: u32) -> Result<()> {
+    // Verify the target process belongs to the current user before signalling it.
+    let my_uid_out = std::process::Command::new("id").arg("-u").output()?;
+    if !my_uid_out.status.success() {
+        bail!("Failed to determine current user UID");
+    }
+    let my_uid = String::from_utf8_lossy(&my_uid_out.stdout)
+        .trim()
+        .to_string();
+
+    let ps_out = std::process::Command::new("ps")
+        .args(["-o", "uid=", "-p", &pid.to_string()])
+        .output()?;
+    if !ps_out.status.success() {
+        bail!("Process {} not found or inaccessible", pid);
+    }
+    let target_uid = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
+    if target_uid.is_empty() || target_uid != my_uid {
+        bail!(
+            "Refusing to terminate PID {}: process is not owned by the current user",
+            pid
+        );
+    }
+
     let status = std::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()?;

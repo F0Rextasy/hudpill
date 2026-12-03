@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in hudpill
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: hudpill version
+      description: Output of `hudpill --version`
+      placeholder: "hudpill 0.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: HUD Mode
+      options:
+        - Native Win32 floating pill
+        - Cross-OS ANSI TUI (--tui)
+        - Headless daemon (hudpill daemon)
+        - Claude Code hook (hudpill emit --from-claude-hook)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and reproduction steps.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      render: shell

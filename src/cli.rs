@@ -8,12 +8,24 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:47821";
 #[command(
     name = "hudpill",
     version,
-    about = "Ultra-lightweight native Rust Dynamic Island HUD for coding agents on Windows, macOS, and Linux"
+    about = "Ultra-lightweight native Rust HUD for coding agents (Win32 floating pill + cross-OS ANSI TUI)"
 )]
 pub struct Cli {
     /// Local IPC address (also configurable via HUDPILL_ADDR)
     #[arg(long, global = true, env = "HUDPILL_ADDR", default_value = DEFAULT_ADDR)]
     pub addr: String,
+
+    /// Bearer token for IPC authentication (defaults to ~/.hudpill/token or HUDPILL_TOKEN)
+    #[arg(long, global = true, env = "HUDPILL_TOKEN")]
+    pub token: Option<String>,
+
+    /// Opt-in: allow `hudpill kill` RPC requests to terminate tracked local PIDs (disabled by default)
+    #[arg(long, global = true)]
+    pub allow_kill: bool,
+
+    /// Opt-in: allow binding IPC server on a non-loopback address (requires bearer token)
+    #[arg(long, global = true)]
+    pub allow_non_loopback: bool,
 
     /// Force live terminal HUD mode instead of native desktop pill window
     #[arg(long)]
