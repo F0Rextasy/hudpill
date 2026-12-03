@@ -2,6 +2,26 @@
 
 All notable changes to `hudpill` are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **One-Click Blocking Approval Flow (`PermissionRequest`):**
+  - Added `RequestApproval` and `ResolveApproval` authenticated IPC commands backed by non-starving bounded waiter threads.
+  - Added `hudpill approve <session> [--reason ...]` and `hudpill deny <session> [--reason ...]` CLI subcommands.
+  - Extended `hudpill emit --from-claude-hook --wait-approval [--approval-timeout-secs 120]` to wait for user decisions from the Win32 pill drawer, interactive TUI hotkeys, or CLI, emitting Claude Code's official `PermissionRequest` decision JSON (`hookSpecificOutput.decision.behavior = "allow" | "deny"`) with exit `0`, while failing open cleanly (exit `0`, empty stdout) if the daemon is offline or the timeout expires.
+- **Win32 Expandable Multi-Session Drawer, System Tray & Sound:**
+  - Click the floating Win32 pill to expand a multi-session OLED drawer showing up to 5 active sessions with clickable `[Approve]`, `[Deny]`, and `[Jump]` controls.
+  - Added a native Win32 system tray icon (`Shell_NotifyIconW`, cleaned up on `WM_DESTROY`) with right-click quick actions (Approve/Deny Pending, Expand/Collapse Drawer, Jump, Clear Done, Quit).
+  - Added `--sound` opt-in alert chime (`MessageBeep` on Windows, terminal BEL on Unix) triggered when a session newly enters `NeedsApproval` or `Error`.
+- **Interactive Cross-OS ANSI TUI & OS Helpers:**
+  - Added non-blocking keyboard controls to `--tui` (`j`/`k` or Up/Down arrows select, `a` approve, `d` deny, `c` clear done, `Enter` jump focus, `q` quit) while preserving alternate screen, cursor restore, and zero-flicker dirty-flag redraws.
+  - Added zero-C-dependency focus and notification helpers for macOS (`osascript`) and Linux (`wmctrl` / `notify-send`).
+- **Multi-Agent Hook Adapters & `hudpill doctor`:**
+  - Extended `hudpill hook install/uninstall` to support `claude`, `codex` (`~/.codex/config.toml`), `opencode` (`~/.config/opencode/plugins/hudpill.js`), `cursor` (`~/.cursor/hooks.json`), and `gemini` (`~/.gemini/settings.json`) with atomic writes, `.bak` preservation, and idempotency.
+  - Added `hudpill doctor [--json]` to verify token permissions, loopback IPC reachability, installed agent hooks across all 5 agents, and platform UI mode.
+- **Packaging & Social Preview:**
+  - Added `install.sh` (SHA-256 verified POSIX installer), `packaging/homebrew/hudpill.rb`, `packaging/scoop/hudpill.json`, and `1280x640` `assets/og-social.png`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Security

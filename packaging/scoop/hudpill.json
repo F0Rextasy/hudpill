@@ -1,0 +1,26 @@
+{
+  "version": "0.3.0",
+  "description": "Ultra-lightweight native Rust HUD for parallel coding agents (Win32 floating pill + interactive ANSI TUI)",
+  "homepage": "https://github.com/F0Rextasy/hudpill",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/F0Rextasy/hudpill/releases/download/v0.3.0/hudpill-v0.3.0-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_SHA256_X86_64_PC_WINDOWS_MSVC"
+    }
+  },
+  "bin": "hudpill.exe",
+  "checkver": {
+    "github": "https://github.com/F0Rextasy/hudpill"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/F0Rextasy/hudpill/releases/download/v$version/hudpill-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
+}

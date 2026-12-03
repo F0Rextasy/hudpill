@@ -2,13 +2,14 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::actions::kill_pid;
+use crate::actions::{kill_pid, notify_alert};
 use crate::protocol::{RpcEnvelope, RpcRequest, RpcResponse};
 use crate::state::{lock_state, HudState};
 
@@ -16,11 +17,16 @@ pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 const MAX_IPC_RESPONSE_BYTES: usize = 256 * 1024;
 const WORKER_POOL_SIZE: usize = 12;
 const WORKER_QUEUE_CAPACITY: usize = 64;
+const MAX_PENDING_WAITERS: usize = 32;
+const MAX_APPROVAL_TIMEOUT_SECS: u64 = 600;
+
+static ACTIVE_APPROVAL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct IpcConfig {
     pub token: String,
     pub allow_kill: bool,
     pub allow_non_loopback: bool,
+    pub sound: bool,
     pub on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -171,6 +177,14 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+pub fn is_loopback_addr(addr: &str) -> bool {
+    let Ok(iter) = addr.to_socket_addrs() else {
+        return false;
+    };
+    let resolved: Vec<_> = iter.collect();
+    !resolved.is_empty() && resolved.iter().all(|sa| sa.ip().is_loopback())
+}
+
 pub fn validate_bind_addr(addr: &str, allow_non_loopback: bool, token: &str) -> Result<()> {
     let resolved: Vec<_> = addr
         .to_socket_addrs()
@@ -247,7 +261,7 @@ pub fn spawn_ipc_server(addr: &str, state: Arc<Mutex<HudState>>, cfg: IpcConfig)
 fn handle_client(
     mut stream: TcpStream,
     state: &Arc<Mutex<HudState>>,
-    cfg: &IpcConfig,
+    cfg: &Arc<IpcConfig>,
 ) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -259,14 +273,10 @@ fn handle_client(
     }
 
     if raw_buf.len() > MAX_IPC_FRAME_BYTES {
-        let resp = RpcResponse {
-            ok: false,
-            message: Some(format!(
-                "Request exceeds {} byte frame limit",
-                MAX_IPC_FRAME_BYTES
-            )),
-            snapshot: None,
-        };
+        let resp = RpcResponse::err(
+            format!("Request exceeds {} byte frame limit", MAX_IPC_FRAME_BYTES),
+            None,
+        );
         write_response(&mut stream, &resp)?;
         return Ok(());
     }
@@ -274,11 +284,7 @@ fn handle_client(
     let line = match String::from_utf8(raw_buf) {
         Ok(s) => s,
         Err(_) => {
-            let resp = RpcResponse {
-                ok: false,
-                message: Some("Invalid UTF-8 in IPC request".into()),
-                snapshot: None,
-            };
+            let resp = RpcResponse::err("Invalid UTF-8 in IPC request", None);
             write_response(&mut stream, &resp)?;
             return Ok(());
         }
@@ -292,36 +298,141 @@ fn handle_client(
     let envelope = match serde_json::from_str::<RpcEnvelope>(trimmed) {
         Ok(env) => env,
         Err(e) => {
-            let resp = RpcResponse {
-                ok: false,
-                message: Some(format!("Invalid IPC request: {}", e)),
-                snapshot: None,
-            };
+            let resp = RpcResponse::err(format!("Invalid IPC request: {}", e), None);
             write_response(&mut stream, &resp)?;
             return Ok(());
         }
     };
 
     if !constant_time_eq(&envelope.token, &cfg.token) {
-        let resp = RpcResponse {
-            ok: false,
-            message: Some("Unauthorized: invalid or missing bearer token".into()),
-            snapshot: None,
-        };
+        let resp = RpcResponse::err("Unauthorized: invalid or missing bearer token", None);
         write_response(&mut stream, &resp)?;
         return Ok(());
     }
 
     let mut mutated = false;
+    let mut alert_info: Option<(crate::protocol::AgentState, String)> = None;
     let response = match envelope.request {
         RpcRequest::Emit { event } => {
             let mut guard = lock_state(state);
-            guard.apply_event(event);
+            let alerted = guard.apply_event(event);
+            let snap = guard.snapshot();
+            if let Some(st) = alerted {
+                alert_info = Some((st, snap.headline.clone()));
+            }
             mutated = true;
-            RpcResponse {
-                ok: true,
-                message: None,
-                snapshot: Some(guard.snapshot()),
+            RpcResponse::ok(None, Some(snap))
+        }
+        RpcRequest::RequestApproval {
+            event,
+            timeout_secs,
+        } => {
+            let current_waiters = ACTIVE_APPROVAL_WAITERS.fetch_add(1, Ordering::AcqRel);
+            if current_waiters >= MAX_PENDING_WAITERS {
+                ACTIVE_APPROVAL_WAITERS.fetch_sub(1, Ordering::AcqRel);
+                let resp = RpcResponse::err("Too many concurrent approval waiters", None);
+                write_response(&mut stream, &resp)?;
+                return Ok(());
+            }
+
+            let clamped_secs = timeout_secs.clamp(1, MAX_APPROVAL_TIMEOUT_SECS);
+            let (session_key, rx, alerted, headline) = {
+                let mut guard = lock_state(state);
+                let (key, rx, alerted) = guard.register_approval(event);
+                let headline = guard.snapshot().headline;
+                (key, rx, alerted, headline)
+            };
+
+            if let Some(cb) = &cfg.on_change {
+                cb();
+            }
+            if let Some(st) = alerted {
+                notify_alert(st, &headline, cfg.sound);
+            }
+
+            // Offload blocking wait to a bounded waiter thread so the fixed IPC worker pool
+            // can never starve `ResolveApproval`, `Status`, or `Emit` calls.
+            let wait_state = Arc::clone(state);
+            let wait_cfg = Arc::clone(cfg);
+            thread::spawn(move || {
+                struct WaiterGuard;
+                impl Drop for WaiterGuard {
+                    fn drop(&mut self) {
+                        ACTIVE_APPROVAL_WAITERS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _waiter_guard = WaiterGuard;
+
+                let wait_result = rx.recv_timeout(Duration::from_secs(clamped_secs));
+                let resp = match wait_result {
+                    Ok(decision) => {
+                        let snap = lock_state(&wait_state).snapshot();
+                        RpcResponse {
+                            ok: true,
+                            message: Some(if decision.allow {
+                                "Approved".into()
+                            } else {
+                                "Denied".into()
+                            }),
+                            snapshot: Some(snap),
+                            decision: Some(decision),
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let snap = {
+                            let mut guard = lock_state(&wait_state);
+                            guard.expire_approval(&session_key);
+                            guard.snapshot()
+                        };
+                        if let Some(cb) = &wait_cfg.on_change {
+                            cb();
+                        }
+                        RpcResponse {
+                            ok: true,
+                            message: Some("Approval timed out (fail-open)".into()),
+                            snapshot: Some(snap),
+                            decision: None,
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let snap = lock_state(&wait_state).snapshot();
+                        RpcResponse {
+                            ok: true,
+                            message: Some("Approval cancelled".into()),
+                            snapshot: Some(snap),
+                            decision: None,
+                        }
+                    }
+                };
+                let _ = write_response(&mut stream, &resp);
+            });
+            return Ok(());
+        }
+        RpcRequest::ResolveApproval {
+            session,
+            allow,
+            reason,
+        } => {
+            let mut guard = lock_state(state);
+            let res = guard.resolve_approval(&session, allow, reason);
+            let snap = guard.snapshot();
+            if res.resolved {
+                mutated = true;
+                let verb = if allow { "Approved" } else { "Denied" };
+                let msg = if res.waiters_notified > 0 {
+                    format!(
+                        "{} session '{}' (notified {} waiting hook(s))",
+                        verb, session, res.waiters_notified
+                    )
+                } else {
+                    format!("{} session '{}'", verb, session)
+                };
+                RpcResponse::ok(Some(msg), Some(snap))
+            } else {
+                RpcResponse::err(
+                    format!("No pending approval found for session '{}'", session),
+                    Some(snap),
+                )
             }
         }
         RpcRequest::Status => {
@@ -329,32 +440,23 @@ fn handle_client(
             if guard.evict_expired_done() > 0 {
                 mutated = true;
             }
-            RpcResponse {
-                ok: true,
-                message: None,
-                snapshot: Some(guard.snapshot()),
-            }
+            RpcResponse::ok(None, Some(guard.snapshot()))
         }
         RpcRequest::Clear { session } => {
             let mut guard = lock_state(state);
             let removed = guard.clear(session.as_deref());
             mutated = removed > 0;
-            RpcResponse {
-                ok: true,
-                message: Some(format!("Cleared {} session(s)", removed)),
-                snapshot: Some(guard.snapshot()),
-            }
+            RpcResponse::ok(
+                Some(format!("Cleared {} session(s)", removed)),
+                Some(guard.snapshot()),
+            )
         }
         RpcRequest::Kill { session } => {
             if !cfg.allow_kill {
-                RpcResponse {
-                    ok: false,
-                    message: Some(
-                        "Panic Kill is disabled by default; restart hudpill with --allow-kill to enable"
-                            .into(),
-                    ),
-                    snapshot: None,
-                }
+                RpcResponse::err(
+                    "Panic Kill is disabled by default; restart hudpill with --allow-kill to enable",
+                    None,
+                )
             } else {
                 // Copy PID and drop mutex BEFORE OS process termination
                 let pid_opt = {
@@ -367,28 +469,25 @@ fn handle_client(
                             let mut guard = lock_state(state);
                             guard.clear(Some(&session));
                             mutated = true;
-                            RpcResponse {
-                                ok: true,
-                                message: Some(format!("Terminated PID {} ({})", pid, session)),
-                                snapshot: Some(guard.snapshot()),
-                            }
+                            RpcResponse::ok(
+                                Some(format!("Terminated PID {} ({})", pid, session)),
+                                Some(guard.snapshot()),
+                            )
                         }
                         Err(e) => {
                             let guard = lock_state(state);
-                            RpcResponse {
-                                ok: false,
-                                message: Some(format!("Failed to kill PID {}: {}", pid, e)),
-                                snapshot: Some(guard.snapshot()),
-                            }
+                            RpcResponse::err(
+                                format!("Failed to kill PID {}: {}", pid, e),
+                                Some(guard.snapshot()),
+                            )
                         }
                     },
                     None => {
                         let guard = lock_state(state);
-                        RpcResponse {
-                            ok: false,
-                            message: Some(format!("No PID tracked for session '{}'", session)),
-                            snapshot: Some(guard.snapshot()),
-                        }
+                        RpcResponse::err(
+                            format!("No PID tracked for session '{}'", session),
+                            Some(guard.snapshot()),
+                        )
                     }
                 }
             }
@@ -399,6 +498,9 @@ fn handle_client(
         if let Some(cb) = &cfg.on_change {
             cb();
         }
+    }
+    if let Some((st, headline)) = alert_info {
+        notify_alert(st, &headline, cfg.sound);
     }
 
     write_response(&mut stream, &response)?;
@@ -413,12 +515,13 @@ fn write_response(stream: &mut TcpStream, response: &RpcResponse) -> Result<()> 
     Ok(())
 }
 
-/// Send a single authenticated NDJSON RPC request with an explicit connect timeout.
-pub fn send_request_with_timeout(
+/// Send a single authenticated NDJSON RPC request with explicit connect and read/write timeouts.
+pub fn send_request_with_timeouts(
     addr: &str,
     token: &str,
     req: &RpcRequest,
     connect_timeout: Duration,
+    io_timeout: Duration,
 ) -> Result<RpcResponse> {
     let sock_addr = addr
         .to_socket_addrs()
@@ -433,7 +536,7 @@ pub fn send_request_with_timeout(
                 addr
             )
         })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let envelope = RpcEnvelope {
@@ -452,6 +555,16 @@ pub fn send_request_with_timeout(
     let resp: RpcResponse = serde_json::from_str(resp_str.trim())
         .context("Failed to parse IPC response from hudpill")?;
     Ok(resp)
+}
+
+/// Send a single authenticated NDJSON RPC request with an explicit connect timeout (3s I/O timeout).
+pub fn send_request_with_timeout(
+    addr: &str,
+    token: &str,
+    req: &RpcRequest,
+    connect_timeout: Duration,
+) -> Result<RpcResponse> {
+    send_request_with_timeouts(addr, token, req, connect_timeout, Duration::from_secs(3))
 }
 
 pub fn send_request(addr: &str, token: &str, req: &RpcRequest) -> Result<RpcResponse> {

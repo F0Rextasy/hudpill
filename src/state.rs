@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    sanitize_text, AgentEvent, AgentState, HudSnapshot, SessionInfo, MAX_FIELD_BYTES,
+    sanitize_text, AgentEvent, AgentState, ApprovalDecision, HudSnapshot, SessionInfo,
+    MAX_FIELD_BYTES,
 };
 
 pub const MAX_SESSIONS: usize = 64;
@@ -20,6 +21,7 @@ pub fn lock_state(mutex: &Mutex<HudState>) -> MutexGuard<'_, HudState> {
 #[derive(Debug)]
 pub struct HudState {
     sessions: BTreeMap<String, SessionInfo>,
+    pending_approvals: BTreeMap<String, Vec<mpsc::Sender<ApprovalDecision>>>,
     daily_tokens: u64,
     daily_cost_usd: f64,
     day_index: u64,
@@ -30,6 +32,7 @@ impl Default for HudState {
     fn default() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            pending_approvals: BTreeMap::new(),
             daily_tokens: 0,
             daily_cost_usd: 0.0,
             day_index: now_epoch_secs() / SECS_PER_DAY,
@@ -38,12 +41,21 @@ impl Default for HudState {
     }
 }
 
+/// Result of resolving a pending approval or NeedsApproval session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalResolution {
+    pub resolved: bool,
+    pub waiters_notified: usize,
+}
+
 impl HudState {
-    pub fn apply_event(&mut self, event: AgentEvent) {
-        self.apply_event_at(event, now_epoch_secs());
+    /// Apply an agent event and return `Some(state)` if the session newly entered
+    /// an alert state (`NeedsApproval` or `Error`) for chime/notification triggers.
+    pub fn apply_event(&mut self, event: AgentEvent) -> Option<AgentState> {
+        self.apply_event_at(event, now_epoch_secs())
     }
 
-    pub(crate) fn apply_event_at(&mut self, event: AgentEvent, now: u64) {
+    pub(crate) fn apply_event_at(&mut self, event: AgentEvent, now: u64) -> Option<AgentState> {
         self.rollover_day_if_needed(now);
         self.evict_expired_done_at(now);
 
@@ -93,13 +105,15 @@ impl HudState {
                 .map(|(k, _)| k.clone())
             {
                 self.sessions.remove(&evict_key);
+                self.pending_approvals.remove(&evict_key);
             }
         }
 
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
 
-        let is_existing = self.sessions.contains_key(&session);
+        let prev_state = self.sessions.get(&session).map(|s| s.state);
+        let is_existing = prev_state.is_some();
         let entry = self
             .sessions
             .entry(session.clone())
@@ -116,6 +130,7 @@ impl HudState {
                 pid: event.pid,
                 updated_epoch_secs: now,
                 updated_seq: seq,
+                pending_approval: false,
             });
 
         let state_changed = is_existing && entry.state != event.state;
@@ -140,6 +155,13 @@ impl HudState {
         if event.pid.is_some() {
             entry.pid = event.pid;
         }
+        if event.state != AgentState::NeedsApproval {
+            self.pending_approvals.remove(&session);
+        }
+        entry.pending_approval = self
+            .pending_approvals
+            .get(&session)
+            .is_some_and(|w| !w.is_empty());
 
         let (delta_in, delta_out, delta_cost) = if event.cumulative_usage {
             let d_in = event.tokens_in.saturating_sub(entry.tokens_in);
@@ -174,6 +196,122 @@ impl HudState {
         if delta_cost > 0.0 {
             self.daily_cost_usd += delta_cost;
         }
+
+        let newly_alerted = matches!(event.state, AgentState::NeedsApproval | AgentState::Error)
+            && prev_state != Some(event.state);
+        if newly_alerted {
+            Some(event.state)
+        } else {
+            None
+        }
+    }
+
+    /// Register a blocking approval request for `event`. Forces `NeedsApproval` state
+    /// and returns the sanitized session key, an `mpsc::Receiver` awaiting the user's
+    /// decision, and whether this newly triggered an alert state.
+    pub fn register_approval(
+        &mut self,
+        mut event: AgentEvent,
+    ) -> (String, mpsc::Receiver<ApprovalDecision>, Option<AgentState>) {
+        event.state = AgentState::NeedsApproval;
+        let session_key = {
+            let s = sanitize_text(&event.session, MAX_FIELD_BYTES);
+            if s.is_empty() {
+                "default".to_string()
+            } else {
+                s
+            }
+        };
+        let alerted = self.apply_event(event);
+        let (tx, rx) = mpsc::channel();
+        self.pending_approvals
+            .entry(session_key.clone())
+            .or_default()
+            .push(tx);
+        if let Some(info) = self.sessions.get_mut(&session_key) {
+            info.pending_approval = true;
+        }
+        self.seq = self.seq.saturating_add(1);
+        (session_key, rx, alerted)
+    }
+
+    /// Resolve a pending approval (or a non-blocking `NeedsApproval` session) with `allow` or `deny`.
+    pub fn resolve_approval(
+        &mut self,
+        session: &str,
+        allow: bool,
+        reason: Option<String>,
+    ) -> ApprovalResolution {
+        let session_key = sanitize_text(session, MAX_FIELD_BYTES);
+        let clean_reason = reason
+            .as_deref()
+            .map(|r| sanitize_text(r, MAX_FIELD_BYTES))
+            .filter(|r| !r.is_empty());
+
+        let decision = ApprovalDecision {
+            allow,
+            reason: clean_reason.clone(),
+        };
+
+        let mut waiters_notified = 0usize;
+        if let Some(waiters) = self.pending_approvals.remove(&session_key) {
+            for tx in waiters {
+                if tx.send(decision.clone()).is_ok() {
+                    waiters_notified += 1;
+                }
+            }
+        }
+
+        let session_updated = if let Some(entry) = self.sessions.get_mut(&session_key) {
+            let was_approval = entry.state == AgentState::NeedsApproval || entry.pending_approval;
+            entry.pending_approval = false;
+            if was_approval || waiters_notified > 0 {
+                self.seq = self.seq.saturating_add(1);
+                entry.updated_seq = self.seq;
+                entry.updated_epoch_secs = now_epoch_secs();
+                if allow {
+                    entry.state = AgentState::Thinking;
+                    entry.msg = Some(
+                        clean_reason
+                            .map(|r| format!("Approved: {}", r))
+                            .unwrap_or_else(|| "Approved".to_string()),
+                    );
+                } else {
+                    entry.state = AgentState::Done;
+                    entry.msg = Some(
+                        clean_reason
+                            .map(|r| format!("Denied: {}", r))
+                            .unwrap_or_else(|| "Denied".to_string()),
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        ApprovalResolution {
+            resolved: waiters_notified > 0 || session_updated,
+            waiters_notified,
+        }
+    }
+
+    /// Clean up pending approval bookkeeping after a blocking request times out.
+    pub fn expire_approval(&mut self, session: &str) {
+        let session_key = sanitize_text(session, MAX_FIELD_BYTES);
+        self.pending_approvals.remove(&session_key);
+        if let Some(entry) = self.sessions.get_mut(&session_key) {
+            entry.pending_approval = false;
+            if entry.state == AgentState::NeedsApproval {
+                entry.state = AgentState::Thinking;
+                entry.msg = Some("Approval timed out (failed open)".to_string());
+                self.seq = self.seq.saturating_add(1);
+                entry.updated_seq = self.seq;
+                entry.updated_epoch_secs = now_epoch_secs();
+            }
+        }
     }
 
     pub fn evict_expired_done(&mut self) -> usize {
@@ -206,11 +344,15 @@ impl HudState {
 
     pub fn clear(&mut self, session: Option<&str>) -> usize {
         let removed = if let Some(id) = session {
+            self.pending_approvals.remove(id);
             usize::from(self.sessions.remove(id).is_some())
         } else {
             let before = self.sessions.len();
             self.sessions
                 .retain(|_, s| !matches!(s.state, AgentState::Done | AgentState::Idle));
+            let active_keys: std::collections::HashSet<&String> = self.sessions.keys().collect();
+            self.pending_approvals
+                .retain(|k, _| active_keys.contains(k));
             before - self.sessions.len()
         };
         if removed > 0 {
@@ -397,17 +539,65 @@ mod tests {
         let mut e1 = ev("s1", AgentState::NeedsApproval);
         e1.tool = Some("Bash".into());
         e1.msg = Some("Approve rm?".into());
-        hud.apply_event_at(e1, 1_700_000_000);
+        let alert1 = hud.apply_event_at(e1, 1_700_000_000);
+        assert_eq!(alert1, Some(AgentState::NeedsApproval));
 
-        // Transition to Done with no tool/msg should clear old approval prompt
-        let e2 = ev("s1", AgentState::Done);
-        hud.apply_event_at(e2, 1_700_000_005);
+        // Repeated same alert state should not re-trigger alert chime
+        let alert_repeat = hud.apply_event_at(ev("s1", AgentState::NeedsApproval), 1_700_000_001);
+        assert_eq!(alert_repeat, None);
+
+        let alert2 = hud.apply_event_at(ev("s1", AgentState::Done), 1_700_000_002);
+        assert_eq!(alert2, None);
 
         let snap = hud.snapshot();
-        let s = &snap.sessions[0];
-        assert_eq!(s.state, AgentState::Done);
-        assert!(s.msg.is_none());
-        assert!(s.tool.is_none());
+        assert_eq!(snap.sessions[0].state, AgentState::Done);
+        assert_eq!(snap.sessions[0].tool, None);
+        assert_eq!(snap.sessions[0].msg, None);
+    }
+
+    #[test]
+    fn register_and_resolve_approval_allow_and_deny_notify_waiters() {
+        let mut hud = HudState::default();
+        let (key, rx, alerted) = hud.register_approval(ev("perm-1", AgentState::Thinking));
+        assert_eq!(key, "perm-1");
+        assert_eq!(alerted, Some(AgentState::NeedsApproval));
+        assert!(hud.snapshot().sessions[0].pending_approval);
+
+        let res = hud.resolve_approval("perm-1", true, Some("ok to run".into()));
+        assert!(res.resolved);
+        assert_eq!(res.waiters_notified, 1);
+        let dec = rx.try_recv().unwrap();
+        assert!(dec.allow);
+        assert_eq!(dec.reason.as_deref(), Some("ok to run"));
+        assert_eq!(hud.snapshot().sessions[0].state, AgentState::Thinking);
+        assert!(!hud.snapshot().sessions[0].pending_approval);
+
+        let (_, rx2, _) = hud.register_approval(ev("perm-2", AgentState::NeedsApproval));
+        let res2 = hud.resolve_approval("perm-2", false, Some("too risky".into()));
+        assert!(res2.resolved);
+        assert_eq!(res2.waiters_notified, 1);
+        let dec2 = rx2.try_recv().unwrap();
+        assert!(!dec2.allow);
+        assert_eq!(dec2.reason.as_deref(), Some("too risky"));
+        let denied_session = hud
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.session == "perm-2")
+            .unwrap();
+        assert_eq!(denied_session.state, AgentState::Done);
+        assert!(!denied_session.pending_approval);
+    }
+
+    #[test]
+    fn expire_approval_clears_pending_flag_and_leaves_needs_approval() {
+        let mut hud = HudState::default();
+        let (_key, _rx, _) = hud.register_approval(ev("exp-1", AgentState::NeedsApproval));
+        assert_eq!(hud.snapshot().primary_state, AgentState::NeedsApproval);
+        hud.expire_approval("exp-1");
+        let snap = hud.snapshot();
+        assert_eq!(snap.primary_state, AgentState::Thinking);
+        assert!(!snap.sessions[0].pending_approval);
     }
 
     #[test]

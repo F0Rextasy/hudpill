@@ -1,14 +1,14 @@
 [package]
 name = "hudpill"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
-description = "Ultra-lightweight native Rust HUD for coding agents (Win32 floating pill + cross-OS ANSI TUI) supporting Claude Code, Codex, OpenCode, Cursor, and SSH sessions."
+description = "Ultra-lightweight native Rust HUD for coding agents (Win32 floating pill + interactive cross-OS ANSI TUI) with one-click Approve/Deny, multi-agent hooks, and SSH telemetry."
 license = "MIT"
 repository = "https://github.com/F0Rextasy/hudpill"
 homepage = "https://crates.io/crates/hudpill"
 readme = "README.md"
-exclude = ["assets/demo.gif", "assets/hero-real.png", "PLAN.md", ".github/**"]
+exclude = ["assets/demo.gif", "assets/hero-real.png", "assets/og-social.png", "PLAN.md", ".github/**"]
 keywords = ["dynamic-island", "ai-agents", "claude-code", "hud", "cli"]
 categories = ["command-line-utilities", "development-tools", "gui"]
 
@@ -33,11 +33,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -31,6 +31,10 @@ pub struct Cli {
     #[arg(long)]
     pub tui: bool,
 
+    /// Trigger a subtle native alert chime when a session enters NeedsApproval or Error
+    #[arg(long, global = true)]
+    pub sound: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -82,9 +86,37 @@ pub enum Command {
         #[arg(long)]
         pid: Option<u32>,
 
-        /// Parse Claude Code hook JSON directly from stdin (PreToolUse / Notification / PostToolUse / Stop)
+        /// Parse Claude Code hook JSON directly from stdin (PermissionRequest / PreToolUse / Notification / PostToolUse / Stop)
         #[arg(long)]
         from_claude_hook: bool,
+
+        /// Block on PermissionRequest hooks until user clicks Approve/Deny (or timeout expires; fails open)
+        #[arg(long)]
+        wait_approval: bool,
+
+        /// Timeout in seconds when waiting for an interactive approval decision
+        #[arg(long, default_value_t = 120)]
+        approval_timeout_secs: u64,
+    },
+
+    /// Approve a pending session permission request from the CLI
+    Approve {
+        /// Session id to approve
+        session: String,
+
+        /// Optional note passed back to the waiting agent
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Deny a pending session permission request from the CLI
+    Deny {
+        /// Session id to deny
+        session: String,
+
+        /// Optional denial reason passed back to the waiting agent
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Query active agent sessions and current pill status
@@ -112,6 +144,13 @@ pub enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
+
+    /// Diagnose token permissions, loopback IPC reachability, installed agent hooks, and UI mode
+    Doctor {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,7 +161,7 @@ pub enum HookAction {
         #[arg(value_enum)]
         target: HookTarget,
 
-        /// Custom settings.json path (defaults to ~/.claude/settings.json)
+        /// Custom config path (defaults to the agent's standard config location)
         #[arg(long)]
         settings: Option<PathBuf>,
     },
@@ -132,15 +171,19 @@ pub enum HookAction {
         #[arg(value_enum)]
         target: HookTarget,
 
-        /// Custom settings.json path (defaults to ~/.claude/settings.json)
+        /// Custom config path (defaults to the agent's standard config location)
         #[arg(long)]
         settings: Option<PathBuf>,
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookTarget {
     Claude,
+    Codex,
+    Opencode,
+    Cursor,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

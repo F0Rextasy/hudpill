@@ -1,5 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 
+use crate::protocol::AgentState;
+
 /// On Windows, walk the parent process tree from the current process to find the first
 /// ancestor PID owning a visible top-level window (e.g. WindowsTerminal, Code, Alacritty).
 #[cfg(windows)]
@@ -173,6 +175,149 @@ pub fn focus_pid(target_pid: u32) -> bool {
             AttachThreadInput(cur_thread, fg_thread, 0);
         }
         ok
+    }
+}
+
+/// On macOS, raise the application owning `target_pid` via `osascript` (zero Cocoa/ObjC deps).
+#[cfg(target_os = "macos")]
+pub fn focus_pid(target_pid: u32) -> bool {
+    if target_pid <= 1 {
+        return false;
+    }
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of first process whose unix id is {} to true",
+        target_pid
+    );
+    std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// On Linux, locate the window owned by `target_pid` via `wmctrl -lp` and activate it.
+#[cfg(target_os = "linux")]
+pub fn focus_pid(target_pid: u32) -> bool {
+    if target_pid <= 1 {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("wmctrl").arg("-lp").output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let pid_str = target_pid.to_string();
+    let Some(win_id) = listing.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let id = parts.next()?;
+        let _desktop = parts.next()?;
+        let pid = parts.next()?;
+        if pid == pid_str {
+            Some(id.to_string())
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    std::process::Command::new("wmctrl")
+        .args(["-i", "-a", &win_id])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn focus_pid(_target_pid: u32) -> bool {
+    false
+}
+
+/// Play a subtle native alert chime when entering `NeedsApproval` or `Error`.
+pub fn play_alert_sound(state: AgentState) {
+    if !matches!(state, AgentState::NeedsApproval | AgentState::Error) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONEXCLAMATION, MB_ICONHAND};
+        let kind = match state {
+            AgentState::Error => MB_ICONHAND,
+            _ => MB_ICONEXCLAMATION,
+        };
+        unsafe {
+            let _ = MessageBeep(kind);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(b"\x07");
+        let _ = stderr.flush();
+    }
+}
+
+/// Send an optional OS-native desktop notification on macOS (`osascript`) or Linux (`notify-send`).
+#[cfg(target_os = "macos")]
+pub fn send_os_notification(title: &str, body: &str) -> bool {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        esc(body),
+        esc(title)
+    );
+    std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_os_notification(title: &str, body: &str) -> bool {
+    std::process::Command::new("notify-send")
+        .args(["--app-name=hudpill", "--", title, body])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn send_os_notification(_title: &str, _body: &str) -> bool {
+    false
+}
+
+/// Dispatch alert audio (when `--sound` is enabled) and non-Windows desktop notification.
+pub fn notify_alert(state: AgentState, headline: &str, sound_enabled: bool) {
+    if !matches!(state, AgentState::NeedsApproval | AgentState::Error) {
+        return;
+    }
+    if sound_enabled {
+        play_alert_sound(state);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if sound_enabled {
+        let title = match state {
+            AgentState::NeedsApproval => "hudpill: Approval Needed",
+            AgentState::Error => "hudpill: Agent Error",
+            _ => "hudpill",
+        };
+        let _ = send_os_notification(title, headline);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (headline, send_os_notification("", ""));
     }
 }
 

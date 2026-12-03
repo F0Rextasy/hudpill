@@ -366,3 +366,335 @@ fn refuses_non_loopback_bind_by_default() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-non-loopback"));
 }
+
+fn wait_for_pending_approval(addr: &str, session: &str) {
+    for _ in 0..60 {
+        let out = Command::new(hudpill_bin())
+            .args(["--addr", addr, "--token", TEST_TOKEN, "status", "--json"])
+            .output()
+            .unwrap();
+        if out.status.success() {
+            let snap: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if let Some(arr) = snap["sessions"].as_array() {
+                if arr
+                    .iter()
+                    .any(|s| s["session"] == session && s["pending_approval"] == true)
+                {
+                    return;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    panic!("session '{}' did not enter pending_approval", session);
+}
+
+#[test]
+fn blocking_claude_permission_request_allow_outputs_official_json_and_exits_zero() {
+    let addr = free_local_addr();
+    let mut daemon = spawn_daemon(&addr, &[]);
+
+    let mut hook_child = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &addr,
+            "--token",
+            TEST_TOKEN,
+            "emit",
+            "--from-claude-hook",
+            "--wait-approval",
+            "--approval-timeout-secs",
+            "15",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    hook_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"perm-allow-1","cwd":"/work/hudpill","tool_name":"Bash","tool_input":{"command":"cargo test"}}"#,
+        )
+        .unwrap();
+    drop(hook_child.stdin.take());
+
+    wait_for_pending_approval(&addr, "perm-allow-1");
+
+    let approve_out = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &addr,
+            "--token",
+            TEST_TOKEN,
+            "approve",
+            "perm-allow-1",
+            "--reason",
+            "safe test command",
+        ])
+        .output()
+        .unwrap();
+    assert!(approve_out.status.success());
+    assert!(String::from_utf8_lossy(&approve_out.stdout).contains("Approved"));
+
+    let hook_out = hook_child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    let json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["hookEventName"],
+        "PermissionRequest"
+    );
+    assert_eq!(json["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    assert_eq!(
+        json["hookSpecificOutput"]["decision"]["message"],
+        "safe test command"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn blocking_claude_permission_request_deny_outputs_official_json_and_exits_zero() {
+    let addr = free_local_addr();
+    let mut daemon = spawn_daemon(&addr, &[]);
+
+    let mut hook_child = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &addr,
+            "--token",
+            TEST_TOKEN,
+            "emit",
+            "--from-claude-hook",
+            "--wait-approval",
+            "--approval-timeout-secs",
+            "15",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    hook_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"perm-deny-1","cwd":"/work/hudpill","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}"#,
+        )
+        .unwrap();
+    drop(hook_child.stdin.take());
+
+    wait_for_pending_approval(&addr, "perm-deny-1");
+
+    let deny_out = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &addr,
+            "--token",
+            TEST_TOKEN,
+            "deny",
+            "perm-deny-1",
+            "--reason",
+            "blocked by user",
+        ])
+        .output()
+        .unwrap();
+    assert!(deny_out.status.success());
+    assert!(String::from_utf8_lossy(&deny_out.stdout).contains("Denied"));
+
+    let hook_out = hook_child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    let json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(
+        json["hookSpecificOutput"]["hookEventName"],
+        "PermissionRequest"
+    );
+    assert_eq!(json["hookSpecificOutput"]["decision"]["behavior"], "deny");
+    assert_eq!(
+        json["hookSpecificOutput"]["decision"]["message"],
+        "blocked by user"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn blocking_claude_permission_request_timeout_fails_open_cleanly() {
+    let addr = free_local_addr();
+    let mut daemon = spawn_daemon(&addr, &[]);
+
+    let mut hook_child = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &addr,
+            "--token",
+            TEST_TOKEN,
+            "emit",
+            "--from-claude-hook",
+            "--wait-approval",
+            "--approval-timeout-secs",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    hook_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"perm-timeout-1","tool_name":"Bash"}"#,
+        )
+        .unwrap();
+    drop(hook_child.stdin.take());
+
+    let out = hook_child.wait_with_output().unwrap();
+    assert!(out.status.success(), "timeout must fail open with exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "timeout fail-open must not emit blocking JSON decision"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn blocking_claude_permission_request_offline_daemon_fails_open_cleanly() {
+    let closed_addr = free_local_addr();
+    let mut hook_child = Command::new(hudpill_bin())
+        .args([
+            "--addr",
+            &closed_addr,
+            "--token",
+            TEST_TOKEN,
+            "emit",
+            "--from-claude-hook",
+            "--wait-approval",
+            "--approval-timeout-secs",
+            "5",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    hook_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"perm-off-1","tool_name":"Bash"}"#,
+        )
+        .unwrap();
+    drop(hook_child.stdin.take());
+
+    let out = hook_child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn cli_multi_agent_hook_install_and_uninstall_codex_cursor_opencode_gemini() {
+    let tmp = std::env::temp_dir().join(format!("hudpill-multi-hooks-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let cases = [
+        (
+            "codex",
+            tmp.join("codex-config.toml"),
+            "Installed 1",
+            "Removed 1",
+        ),
+        (
+            "cursor",
+            tmp.join("cursor-hooks.json"),
+            "Installed 3",
+            "Removed 3",
+        ),
+        (
+            "opencode",
+            tmp.join("opencode-hudpill.js"),
+            "Installed 1",
+            "Removed 1",
+        ),
+        (
+            "gemini",
+            tmp.join("gemini-settings.json"),
+            "Installed 4",
+            "Removed 4",
+        ),
+    ];
+
+    for (agent, path, expected_inst, expected_uninst) in cases {
+        let p = path.to_str().unwrap();
+        let inst = Command::new(hudpill_bin())
+            .args(["hook", "install", agent, "--settings", p])
+            .output()
+            .unwrap();
+        assert!(inst.status.success(), "install failed for {}", agent);
+        assert!(
+            String::from_utf8_lossy(&inst.stdout).contains(expected_inst),
+            "unexpected install output for {}: {}",
+            agent,
+            String::from_utf8_lossy(&inst.stdout)
+        );
+
+        // Idempotent second install
+        let inst2 = Command::new(hudpill_bin())
+            .args(["hook", "install", agent, "--settings", p])
+            .output()
+            .unwrap();
+        assert!(inst2.status.success());
+        assert!(String::from_utf8_lossy(&inst2.stdout).contains("Installed 0"));
+
+        // Clean uninstall
+        let uninst = Command::new(hudpill_bin())
+            .args(["hook", "uninstall", agent, "--settings", p])
+            .output()
+            .unwrap();
+        assert!(uninst.status.success(), "uninstall failed for {}", agent);
+        assert!(
+            String::from_utf8_lossy(&uninst.stdout).contains(expected_uninst),
+            "unexpected uninstall output for {}: {}",
+            agent,
+            String::from_utf8_lossy(&uninst.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_doctor_json_reports_live_reachable_daemon() {
+    let addr = free_local_addr();
+    let mut daemon = spawn_daemon(&addr, &[]);
+
+    let out = Command::new(hudpill_bin())
+        .args(["--addr", &addr, "--token", TEST_TOKEN, "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["version"], "0.3.0");
+    assert_eq!(report["ipc"]["reachable"], true);
+    assert_eq!(report["ipc"]["is_loopback"], true);
+    assert_eq!(report["overall_ok"], true);
+    assert_eq!(report["hooks"].as_array().unwrap().len(), 5);
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

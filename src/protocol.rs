@@ -96,6 +96,19 @@ pub struct SessionInfo {
     pub updated_epoch_secs: u64,
     #[serde(default)]
     pub updated_seq: u64,
+    #[serde(default)]
+    pub pending_approval: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub allow: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn default_approval_timeout_secs() -> u64 {
+    120
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,10 +137,27 @@ pub struct RpcEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum RpcRequest {
-    Emit { event: AgentEvent },
+    Emit {
+        event: AgentEvent,
+    },
+    RequestApproval {
+        event: AgentEvent,
+        #[serde(default = "default_approval_timeout_secs")]
+        timeout_secs: u64,
+    },
+    ResolveApproval {
+        session: String,
+        allow: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Status,
-    Clear { session: Option<String> },
-    Kill { session: String },
+    Clear {
+        session: Option<String>,
+    },
+    Kill {
+        session: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +167,65 @@ pub struct RpcResponse {
     pub message: Option<String>,
     #[serde(default)]
     pub snapshot: Option<HudSnapshot>,
+    #[serde(default)]
+    pub decision: Option<ApprovalDecision>,
+}
+
+impl RpcResponse {
+    pub fn ok(message: Option<String>, snapshot: Option<HudSnapshot>) -> Self {
+        Self {
+            ok: true,
+            message,
+            snapshot,
+            decision: None,
+        }
+    }
+
+    pub fn err(message: impl Into<String>, snapshot: Option<HudSnapshot>) -> Self {
+        Self {
+            ok: false,
+            message: Some(message.into()),
+            snapshot,
+            decision: None,
+        }
+    }
+}
+
+/// Format Claude Code's official PermissionRequest hook decision JSON.
+pub fn format_claude_permission_decision(allow: bool, reason: Option<&str>) -> Value {
+    let behavior = if allow { "allow" } else { "deny" };
+    let msg = reason
+        .map(|r| sanitize_text(r, MAX_FIELD_BYTES))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if allow {
+                "Approved via hudpill".to_string()
+            } else {
+                "Denied via hudpill".to_string()
+            }
+        });
+
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {
+                "behavior": behavior,
+                "message": msg
+            }
+        }
+    })
+}
+
+/// Return true if the raw Claude Code hook stdin JSON represents a `PermissionRequest` event.
+pub fn is_claude_permission_request(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("hook_event_name")
+                .and_then(Value::as_str)
+                .map(|s| s == "PermissionRequest")
+        })
+        .unwrap_or(false)
 }
 
 /// Strip all ANSI/VT escape sequences (CSI, OSC, DCS/PM/APC/SOS, 2-byte ESC) and
@@ -602,5 +691,43 @@ mod tests {
         assert!((ev.cost_usd - 0.10).abs() < 1e-6);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn formats_claude_permission_request_allow_and_deny_json() {
+        let allow_json = format_claude_permission_decision(true, Some("\x1b[31mLooks safe\x1b[0m"));
+        assert_eq!(
+            allow_json["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
+        assert_eq!(
+            allow_json["hookSpecificOutput"]["decision"]["behavior"],
+            "allow"
+        );
+        assert_eq!(
+            allow_json["hookSpecificOutput"]["decision"]["message"],
+            "Looks safe"
+        );
+
+        let deny_json = format_claude_permission_decision(false, None);
+        assert_eq!(
+            deny_json["hookSpecificOutput"]["decision"]["behavior"],
+            "deny"
+        );
+        assert_eq!(
+            deny_json["hookSpecificOutput"]["decision"]["message"],
+            "Denied via hudpill"
+        );
+    }
+
+    #[test]
+    fn detects_claude_permission_request_event_name() {
+        assert!(is_claude_permission_request(
+            r#"{"hook_event_name":"PermissionRequest","session_id":"s1"}"#
+        ));
+        assert!(!is_claude_permission_request(
+            r#"{"hook_event_name":"PreToolUse","session_id":"s1"}"#
+        ));
+        assert!(!is_claude_permission_request("not json"));
     }
 }
