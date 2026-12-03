@@ -29,6 +29,7 @@ pub enum DrawerHit {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct DrawerRowLayout {
     pub session: SessionInfo,
     pub row_rect: UiRect,
